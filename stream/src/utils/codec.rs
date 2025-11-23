@@ -1,6 +1,9 @@
+use std::{io::IoSlice, task::Poll};
+
 use crate::Error;
 use bytes::{BufMut as _, Bytes, BytesMut};
 use commonware_runtime::{Sink, Stream};
+use futures::{AsyncWrite, AsyncWriteExt};
 
 /// Sends data to the sink with a 4-byte length prefix.
 /// Returns an error if the message is too large or the stream is closed.
@@ -16,11 +19,14 @@ pub async fn send_frame<S: Sink>(
     }
 
     // Prefix `buf` with its length and send it
-    let mut prefixed_buf = BytesMut::with_capacity(4 + buf.len());
     let len: u32 = n.try_into().map_err(|_| Error::SendTooLarge(n))?;
-    prefixed_buf.put_u32(len);
-    prefixed_buf.extend_from_slice(buf);
-    sink.send(prefixed_buf).await.map_err(Error::SendFailed)
+
+    let mut data = StreamData::new(buf.len());
+    data.write_u32(len);
+
+    let _x = data.write_vectored(&[IoSlice::new(buf)]).await.unwrap();
+
+    sink.send(data.0).await.map_err(Error::SendFailed)
 }
 
 /// Receives data from the stream with a 4-byte length prefix.
@@ -41,6 +47,49 @@ pub async fn recv_frame<T: Stream>(
     // Read the rest of the message
     let read = stream.recv(vec![0; len]).await.map_err(Error::RecvFailed)?;
     Ok(read.into())
+}
+
+struct StreamData(BytesMut);
+
+impl StreamData {
+    fn new(buf_len: usize) -> Self {
+        StreamData(BytesMut::with_capacity(4 + buf_len))
+    }
+
+    fn write_u32(&mut self, value: u32) -> &mut Self {
+        self.0.put_u32(value);
+        self
+    }
+}
+
+impl AsyncWrite for StreamData {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        // SAFELY get a mutable reference to the inner BytesMut
+        let this = self.as_mut().get_mut();
+
+        // Write data
+        this.0.extend_from_slice(buf);
+
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
 }
 
 #[cfg(test)]
